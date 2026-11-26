@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Short links with analytics</title>
+<style>
+  :root { --ink:#1b2130; --muted:#5d6779; --line:#d9dee7; --bg:#f2f4f7; --bar:#2f6fd0; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width:760px; margin:0 auto; padding:40px 20px 64px; }
+  h1 { margin:0 0 6px; font-size:28px; }
+  p.lead { margin:0 0 24px; color:var(--muted); }
+  form { display:grid; grid-template-columns:1fr 180px auto; gap:10px; }
+  @media (max-width:640px) { form { grid-template-columns:1fr; } }
+  input { font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:#fff; }
+  button { font:inherit; font-weight:600; padding:10px 18px; border:0; border-radius:10px; background:var(--ink); color:#fff; cursor:pointer; }
+  .msg { color:#b3261e; min-height:20px; font-size:13px; margin-top:6px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:18px 20px; margin-top:16px; }
+  .short { font:600 18px ui-monospace,Menlo,monospace; color:var(--bar); text-decoration:none; word-break:break-all; }
+  .dest { color:var(--muted); font-size:13px; word-break:break-all; }
+  .nums { display:flex; gap:28px; margin:14px 0; }
+  .nums b { display:block; font-size:22px; }
+  .nums span { font-size:12px; color:var(--muted); }
+  .bars { display:grid; grid-template-columns:repeat(14,1fr); gap:4px; align-items:end; height:70px; }
+  .bars div { background:var(--bar); border-radius:3px 3px 0 0; min-height:2px; }
+  .refs { font-size:13px; color:var(--muted); margin-top:10px; }
+  .row { display:flex; justify-content:space-between; gap:12px; align-items:baseline; }
+  button.small { padding:4px 10px; font-size:13px; background:none; color:var(--bar); border:1px solid var(--line); }
+  .mode { color:var(--muted); font-size:13px; margin-top:24px; }
+  .mode code { background:#fff; border:1px solid var(--line); border-radius:5px; padding:1px 5px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Shorten a link</h1>
+  <p class="lead">Get a short link and see who clicks it: total clicks, unique visitors, clicks per day and where visitors came from.</p>
+  <form id="f">
+    <input id="url" type="url" required placeholder="https://example.com/a/very/long/link" aria-label="Long URL">
+    <input id="alias" placeholder="custom alias (optional)" aria-label="Custom alias">
+    <button>Shorten</button>
+  </form>
+  <div class="msg" id="msg" role="status"></div>
+  <div id="list" aria-live="polite"></div>
+  <p class="mode" id="mode"></p>
+</main>
+<script>
+const API = (new URLSearchParams(location.search).get('api') || '').replace(/\/$/, '');
+let demo = false;
+const $ = id => document.getElementById(id);
+const saved = () => { try { return JSON.parse(localStorage.getItem('links') || '[]'); } catch { return []; } };
+const save = l => { try { localStorage.setItem('links', JSON.stringify(l)); } catch {} };
+
+// ── Demo mode (GitHub Pages): the same ideas in the browser ──
+const M = {};
+const B62 = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+let counter = Number(localStorage.getItem('demo-counter') || 0);
+function demoCode(n) { // (n × A + B) mod 62^7, then base62: the scramble from idgen.go
+  const M7 = 3521614606208n; let x = (BigInt(n) * 1580030173n + 948721331207n) % M7, s = '';
+  for (let i = 0; i < 7; i++) { s = B62[Number(x % 62n)] + s; x /= 62n; } return s;
+}
+async function demoApi(method, path, body) {
+  if (method === 'POST') {
+    const code = body.alias || demoCode(counter++); localStorage.setItem('demo-counter', counter);
+    const days = Array.from({ length: 14 }, (_, i) => Math.round(Math.abs(Math.sin(i + code.length)) * 30));
+    M[code] = { url: body.url, days }; return { code, shortUrl: location.origin + '/' + code, url: body.url };
+  }
+  const code = path.split('/')[4], d = M[code]?.days || Array(14).fill(0), total = d.reduce((a, b) => a + b, 0);
+  return { totalClicks: total, uniqueVisitors: Math.round(total * 0.7), daily: d.map(c => ({ clicks: c })),
+    topReferrers: total ? [{ name: 'twitter.com', count: Math.round(total * .5) }, { name: 'direct', count: Math.round(total * .3) }] : [] };
+}
+async function call(method, path, body) {
+  if (demo) return demoApi(method, path, body);
+  const r = await fetch(API + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  const data = await r.json(); if (!r.ok) throw new Error(data.error); return data;
+}
+
+async function render() {
+  const items = saved();
+  const cards = await Promise.all(items.map(async l => {
+    let s; try { s = await call('GET', `/api/v1/links/${l.code}/stats`); } catch { return ''; }
+    const max = Math.max(1, ...s.daily.map(d => d.clicks));
+    return `<div class="card"><div class="row"><a class="short" href="${l.shortUrl}" target="_blank" rel="noopener">${l.shortUrl.replace(/^https?:\/\//, '')}</a>
+      <button class="small" data-copy="${l.shortUrl}">Copy</button></div><div class="dest">→ ${l.url}</div>
+      <div class="nums"><div><b>${s.totalClicks}</b><span>clicks</span></div><div><b>${s.uniqueVisitors}</b><span>unique visitors</span></div></div>
+      <div class="bars" aria-label="Clicks per day, last 14 days">${s.daily.map(d => `<div style="height:${(d.clicks / max) * 100}%" title="${d.day || ''}: ${d.clicks}"></div>`).join('')}</div>
+      <div class="refs">${s.topReferrers.length ? 'Top sources: ' + s.topReferrers.map(r => `${r.name} (${r.count})`).join(', ') : 'No clicks yet. Open the short link to record one.'}</div></div>`;
+  }));
+  $('list').innerHTML = cards.join('');
+}
+
+$('list').onclick = e => { const v = e.target.dataset?.copy; if (v) { navigator.clipboard?.writeText(v); e.target.textContent = 'Copied'; } };
+$('f').onsubmit = async e => {
+  e.preventDefault(); $('msg').textContent = '';
+  try {
+    const body = { url: $('url').value }; if ($('alias').value.trim()) body.alias = $('alias').value.trim();
+    const l = await call('POST', '/api/v1/links', body);
+    save([{ code: l.code, shortUrl: l.shortUrl, url: l.url }, ...saved()].slice(0, 10));
+    $('url').value = $('alias').value = ''; render();
+  } catch (err) { $('msg').textContent = err.message; }
+};
+(async () => {
+  try { const r = await fetch(API + '/healthz'); if (!r.ok) throw 0; } catch { demo = true; }
+  $('mode').innerHTML = demo ? 'Demo mode: no API answered, so codes and stats are simulated in your browser. Add <code>?api=https://your-api-url</code> for the Go backend.' : 'Connected to the Go shortener API.';
+  render(); setInterval(render, 5000);
+})();
+</script>
+</body>
+</html>

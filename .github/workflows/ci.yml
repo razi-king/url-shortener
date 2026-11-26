@@ -1,0 +1,56 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: short, POSTGRES_PASSWORD: short, POSTGRES_DB: short_test }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U short" --health-interval 3s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://short:short@localhost:5432/short_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.23" }
+      - run: go mod tidy
+      - run: go vet ./...
+      - run: go test -race -count=1 -coverprofile=cover.out ./...
+      - run: go tool cover -func=cover.out | tail -1
+      - name: Benchmarks
+        run: go test -run x -bench . -benchtime=100ms -v ./internal/bloom | grep -E "Benchmark|map:"
+
+  e2e:
+    name: Redirects + Kafka analytics (Compose)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build
+      - name: Wait for the API
+        run: for i in $(seq 1 60); do curl -fs localhost:8080/healthz && break; sleep 2; done
+      - name: Shorten, click 5 times, expect the stats through Kafka
+        run: |
+          set -e
+          CODE=$(curl -fs -X POST localhost:8080/api/v1/links -d '{"url":"https://github.com/razi-king"}' | sed 's/.*"code":"\([^"]*\)".*/\1/')
+          echo "code: $CODE"
+          for i in 1 2 3 4 5; do
+            curl -s -o /dev/null -w '%{http_code} ' -H "X-Forwarded-For: 10.0.0.$i" -H "Referer: https://twitter.com/x" localhost:8080/$CODE
+          done; echo
+          for i in $(seq 1 40); do
+            curl -s localhost:8080/api/v1/links/$CODE/stats | tee /tmp/s.json; echo
+            grep -q '"totalClicks":5' /tmp/s.json && grep -q '"uniqueVisitors":5' /tmp/s.json && exit 0
+            sleep 3
+          done
+          exit 1
+      - name: Unknown codes stop at the Bloom filter
+        run: |
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/notacode)" = 404
+          curl -s localhost:8080/metrics
+      - if: always()
+        run: docker compose logs --tail=40
