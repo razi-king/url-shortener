@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -66,7 +67,7 @@ func run() error {
 			return err
 		}
 		defer db.Close()
-		if _, err := db.ExecContext(ctx, links.Schema+analytics.Schema); err != nil {
+		if err := migrate(ctx, db, links.Schema+analytics.Schema); err != nil {
 			return err
 		}
 		linkStore, statStore = links.PostgresStore{DB: db}, analytics.PostgresStore{DB: db}
@@ -88,6 +89,10 @@ func run() error {
 	if b := os.Getenv("KAFKA_BROKERS"); b != "" {
 		k := events.NewKafka(strings.Split(b, ","))
 		defer k.Close()
+		// create the topic before the first click, so no batch is lost to auto-creation
+		if err := k.EnsureTopic(ctx, 3); err != nil {
+			return fmt.Errorf("create kafka topic: %w", err)
+		}
 		bus = k
 	}
 
@@ -137,4 +142,28 @@ func run() error {
 	<-ctx.Done()
 	wg.Wait()
 	return nil
+}
+
+// migrate creates the tables, holding a Postgres advisory lock while it does.
+//
+// Why: the api and analytics containers start at the same moment and both run
+// CREATE TABLE IF NOT EXISTS. "IF NOT EXISTS" is not race-safe in Postgres:
+// two sessions can both see "missing" and the second fails with a duplicate
+// key on pg_class. The transaction-scoped lock makes them take turns; the
+// second one then finds the tables and does nothing. The lock is released
+// automatically when the transaction ends.
+func migrate(ctx context.Context, db *sql.DB, schema string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // no-op after Commit
+	// 7477 is an arbitrary app-wide lock id ("SHRT" would not fit in a bigint nicely)
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7477)`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
+	"strconv"
 	"time"
 
 	"github.com/segmentio/kafka-go"
@@ -29,13 +31,78 @@ func NewKafka(brokers []string) *KafkaBus {
 	}}
 }
 
+// EnsureTopic creates the clicks topic before the first click is published.
+//
+// Why: relying on auto-creation loses the FIRST batch. The broker creates the
+// topic only when that first write arrives, and answers the write itself with
+// "Unknown Topic Or Partition", so those clicks were dropped (CI caught it:
+// 5 redirects, 0 clicks counted). Creating it up front removes the race.
+// It is safe to call from every replica: "already exists" counts as success.
+func (k *KafkaBus) EnsureTopic(ctx context.Context, partitions int) error {
+	var lastErr error
+	// Kafka may still be starting when we boot, so retry for a while.
+	for attempt := 0; attempt < 20; attempt++ {
+		if lastErr = k.createTopic(partitions); lastErr == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return lastErr
+}
+
+// createTopic asks the cluster controller (the only broker allowed to create
+// topics) to create the clicks topic.
+func (k *KafkaBus) createTopic(partitions int) error {
+	conn, err := kafka.Dial("tcp", k.brokers[0])
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	ctrl, err := conn.Controller()
+	if err != nil {
+		return err
+	}
+	cc, err := kafka.Dial("tcp", net.JoinHostPort(ctrl.Host, strconv.Itoa(ctrl.Port)))
+	if err != nil {
+		return err
+	}
+	defer cc.Close()
+	err = cc.CreateTopics(kafka.TopicConfig{Topic: Topic, NumPartitions: partitions, ReplicationFactor: 1})
+	if errors.Is(err, kafka.TopicAlreadyExists) {
+		return nil // another replica (or an earlier run) made it: that's fine
+	}
+	return err
+}
+
+// Publish writes one batch. A short retry covers the moment right after the
+// topic is created, when partition leaders may not be elected yet.
 func (k *KafkaBus) Publish(ctx context.Context, clicks []Click) error {
 	msgs := make([]kafka.Message, len(clicks))
 	for i, c := range clicks {
 		b, _ := json.Marshal(c)
 		msgs[i] = kafka.Message{Key: []byte(c.Code), Value: b}
 	}
-	return k.w.WriteMessages(ctx, msgs...)
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err = k.w.WriteMessages(ctx, msgs...); err == nil {
+			return nil
+		}
+		// only retry errors Kafka itself marks as temporary (leader moving, topic just made)
+		var ke kafka.Error
+		if !errors.As(err, &ke) || !ke.Temporary() {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(attempt+1) * 300 * time.Millisecond):
+		}
+	}
+	return err
 }
 
 // Consume reads up to 500 messages or 1 s worth, hands them over as ONE
