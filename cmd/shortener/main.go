@@ -52,7 +52,10 @@ func run() error {
 	defer stop()
 	role := env("ROLE", "all")
 	now := func() time.Time { return time.Now().UTC() }
-	baseURL := strings.TrimRight(env("BASE_URL", "http://localhost:"+env("PORT", "8080")), "/")
+	// Short links are built from BASE_URL. On Render, RENDER_EXTERNAL_URL is the
+	// service's public https address, so links work there with no setup.
+	// Set BASE_URL yourself when you add a custom (shorter) domain.
+	baseURL := strings.TrimRight(env("BASE_URL", env("RENDER_EXTERNAL_URL", "http://localhost:"+env("PORT", "8080"))), "/")
 	ownHost := ""
 	if u, err := url.Parse(baseURL); err == nil {
 		ownHost = u.Hostname()
